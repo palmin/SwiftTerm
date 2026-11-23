@@ -297,7 +297,16 @@ public protocol TerminalDelegate {
      * The default implementation does nothing.
      */
     func progressUpdate(source: Terminal, state: ProgressState, progress: Int)
-    
+
+    /**
+     * Invoked with the current OSC 7501 records after a report or a removal changed them.
+     * It runs where the terminal is fed, with the terminal state as it is after the change.
+     * Record text is untrusted plain text.
+     *
+     * The default implementation does nothing.
+     */
+    func programStatusChanged(source: Terminal, records: [TerminalProgramStatus])
+
     /**
      * This method is invoked when the client application sends an ENQ (Enquiry) control code (0x05).
      * The terminal should respond with an answerback string.
@@ -425,6 +434,12 @@ open class Terminal {
     var savedReverseWraparound: Bool = false
     var tdel : TerminalDelegate!
     public weak var tmuxDelegate: TerminalTmuxDelegate?
+    // OSC 7501 records, see ProgramStatus.swift
+    var programStatusStore = TerminalProgramStatusStore()
+    // the tmux pane the records came from, kept while control mode restarts
+    var programStatusPaneId: String?
+    // the start of an OSC from a background tmux pane that the next %output completes
+    var tmuxBackgroundPaneTails = [String: [UInt8]]()
 
     /// Cheap per-feed activity counters for the render layer: how many visible
     /// glyphs were inserted and how many line-erase operations (EL/ED) ran
@@ -1026,6 +1041,21 @@ open class Terminal {
                 if oldValue != nil {
                     clearAllKittyImages ()
                 }
+                // program status belongs to the pane that reported it, so another pane
+                // starts without any. Coming back to the same pane after control mode
+                // (re)started can find its programs done or gone, which nothing replays,
+                // so only their results are kept
+                if let pane = currentTmuxPaneId {
+                    // its output is parsed in full from now on
+                    tmuxBackgroundPaneTails[pane] = nil
+                    if let reporting = programStatusPaneId, reporting != pane {
+                        clearProgramStatus ()
+                    } else {
+                        programStatusProcessExited ()
+                    }
+                    programStatusPaneId = pane
+                }
+                tmuxDelegate?.tmuxCurrentPaneChanged(source: self, paneId: currentTmuxPaneId)
             }
         }
     }
@@ -1118,6 +1148,8 @@ open class Terminal {
 #if DEBUG
                 print("tmux: %output dropped (pane \(paneId) is not active pane \(current))")
 #endif
+                // its program status and agent hooks still count
+                scanBackgroundPaneOutput(paneId: paneId, encoded: params[(spaceIdx + 1)...], decode: tmuxDecodeOctal)
                 break
             }
             // suppress %output while capture-pane responses are pending;
@@ -1163,6 +1195,7 @@ open class Terminal {
 #if DEBUG
                 print("tmux: %extended-output dropped (pane \(extPaneId) is not active pane \(current))")
 #endif
+                scanBackgroundPaneOutput(paneId: extPaneId, encoded: params[dataStart...], decode: tmuxDecodeOctal)
                 break
             }
             if tmuxCaptureRemaining > 0 {
@@ -1177,6 +1210,13 @@ open class Terminal {
                 parseTmuxPaneContent(extDecoded[...])
             }
             tmuxDelegate?.tmuxPaneOutput(source: self)
+
+        case "window-close", "unlinked-window-close":
+            // format: windowId
+            let windowBytes = params.prefix(while: { $0 != 10 && $0 != 13 && $0 != 32 })
+            if let windowId = String(data: Data(windowBytes), encoding: .utf8), !windowId.isEmpty {
+                tmuxDelegate?.tmuxWindowClosed(source: self, windowId: windowId)
+            }
 
         case "window-renamed":
             // format: windowId name
@@ -1213,6 +1253,10 @@ open class Terminal {
             parser.tmuxCommandMode = false
             // a kitty transmission from a pane cannot continue in the plain stream
             abandonKittyGraphicsTransmission ()
+            // program status was reported by programs in tmux panes, not the shell we return to
+            clearProgramStatus ()
+            programStatusPaneId = nil
+            tmuxBackgroundPaneTails.removeAll ()
             tmuxDelegate?.tmuxModeEnded(source: self)
 
         case "alert-bell":
@@ -1475,8 +1519,12 @@ open class Terminal {
         // 116 - Reset Tektronix background color.
         
         parser.oscHandlers [99] = oscDesktopNotification
+        // 133 - shell integration marks, where a new prompt ends working program status
+        parser.oscHandlers [133] = oscSemanticPrompt
         parser.oscHandlers [777] = oscNotification
         parser.oscHandlers [1337] = osciTerm2
+        // 7501 - program status
+        parser.oscHandlers [7501] = oscProgramStatus
 
         // APC G is the kitty graphics protocol; other APC strings are ignored
         parser.apcHandler = { command, content in
@@ -1548,6 +1596,7 @@ open class Terminal {
                         self.currentTmuxPaneId = nil
                         self.currentTmuxSessionId = nil
                         self.currentTmuxWindowId = nil
+                        self.tmuxBackgroundPaneTails.removeAll ()
                         self.tmuxDelegate?.tmuxModeStarted(source: self)
                     }
                 }
@@ -2512,23 +2561,28 @@ open class Terminal {
     }
 
     // OSC 9;4 progress reporting:
-    //    ESC ] 9 ; 4 ; <state> ; <progress> \a
+    //    ESC ] 9 ; 4 ; <state> [; <progress>] \a
     // State: 0 = hide, 1 = normal, 2 = error, 3 = indeterminate, 4 = warning
-    // Progress: 0-100 percentage
+    // Progress: 0-100 percentage. Windows Terminal and ConEmu accept the
+    // progress being left out or empty, as in 9;4;0 or 9;4;3;, and take it as 0
     func oscProgressReport(_ data: ArraySlice<UInt8>) {
         guard let text = String(bytes: data, encoding: .utf8) else {
             return
         }
-        
-        let parts = text.split(separator: ";", maxSplits: 2)
-        guard parts.count == 3,
+
+        let parts = text.split(separator: ";", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count >= 2,
               parts[0] == "4",  // sub-command must be 4 for progress
               let stateValue = Int(parts[1]),
-              let state = ProgressState(rawValue: stateValue),
-              let progress = Int(parts[2]) else {
+              let state = ProgressState(rawValue: stateValue) else {
             return
         }
-        
+        var progress = 0
+        if parts.count == 3, !parts[2].isEmpty {
+            guard let value = Int(parts[2]) else { return }
+            progress = min(max(value, 0), 100)
+        }
+
         tdel.progressUpdate(source: self, state: state, progress: progress)
     }
     
@@ -5580,7 +5634,9 @@ open class Terminal {
     // ESC c Full Reset (RIS)
     /// This performs a full reset of the terminal, like a soft reset, but additionally resets the buffer conents and scroll area.
     /// for a soft reset see `softReset`
-    public func resetToInitialState ()
+    /// keepProgramStatus is for a host that resets the terminal itself, such as when tmux
+    /// control mode starts, where the records are not the program's to lose
+    public func resetToInitialState (keepProgramStatus: Bool = false)
     {
 #if DEBUG
         print("tmux: resetToInitialState called yBase=\(buffer.yBase) lines=\(buffer.lines.count)")
@@ -5589,6 +5645,10 @@ open class Terminal {
         options.rows = rows
         options.cols = cols
         let savedCursorHidden = cursorHidden
+        // RIS removes all program status records, while a soft reset keeps them
+        if !keepProgramStatus {
+            clearProgramStatus ()
+        }
         setup (isReset: true)
         // kitty images and placements on both screens go with the reset, as does a
         // transmission still arriving, which would otherwise continue into the next stream
@@ -6428,6 +6488,15 @@ public protocol TerminalTmuxDelegate: AnyObject {
     /// in the buffer and should be re-captured, and an SFSTATE query should
     /// refresh `currentTmuxPaneId` so its output passes the active-pane filter.
     func tmuxActiveWindowChanged(source: Terminal)
+    /// called with OSC 6 (agent hooks), 133 (prompt marks) and 7501 (program status)
+    /// sequences from panes other than the current one, whose output is otherwise
+    /// dropped. `content` is what follows the code and its semicolon, and only valid
+    /// during the call, which runs where the terminal is fed
+    func tmuxBackgroundPaneOsc(source: Terminal, paneId: String, code: Int, content: ArraySlice<UInt8>)
+    /// called on `%window-close` and `%unlinked-window-close`
+    func tmuxWindowClosed(source: Terminal, windowId: String)
+    /// called when `currentTmuxPaneId` changed, nil while control mode (re)starts
+    func tmuxCurrentPaneChanged(source: Terminal, paneId: String?)
 }
 
 public extension TerminalTmuxDelegate {
@@ -6436,6 +6505,9 @@ public extension TerminalTmuxDelegate {
     func tmuxSubscriptionChanged(source: Terminal, id: String, sessionId: String, windowId: String, paneId: String, value: String) {}
     func tmuxLayoutChanged(source: Terminal, windowId: String, cols: Int, rows: Int, hasSplits: Bool) {}
     func tmuxActiveWindowChanged(source: Terminal) {}
+    func tmuxBackgroundPaneOsc(source: Terminal, paneId: String, code: Int, content: ArraySlice<UInt8>) {}
+    func tmuxWindowClosed(source: Terminal, windowId: String) {}
+    func tmuxCurrentPaneChanged(source: Terminal, paneId: String?) {}
 }
 
 // Default implementations
@@ -6570,7 +6642,10 @@ public extension TerminalDelegate {
     }
 
     func progressUpdate(source: Terminal, state: ProgressState, progress: Int) {
-        
+
+    }
+
+    func programStatusChanged(source: Terminal, records: [TerminalProgramStatus]) {
     }
 
 }
