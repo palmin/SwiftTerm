@@ -1485,8 +1485,8 @@ open class Terminal {
         parser.oscHandlers [7] = oscSetCurrentDirectory
         
         parser.oscHandlers [8] = oscHyperlink
-        // 9;4 - Progress reporting (ConEmu/Windows Terminal)
-        parser.oscHandlers [9] = oscProgressReport
+        // 9;4 - Progress reporting and 9;9 - current directory (ConEmu/Windows Terminal)
+        parser.oscHandlers [9] = oscConEmu
         //  10 - Change VT100 text foreground color to Pt.
         parser.oscHandlers [10] = oscSetTextForeground
         //  11 - Change VT100 text background color to Pt.
@@ -2558,6 +2558,55 @@ open class Terminal {
             }
         }
         return String(String.UnicodeScalarView(scalars))
+    }
+
+    // OSC 9 carries ConEmu's commands, of which Windows Terminal takes 9;4 progress
+    // and 9;9 current directory
+    func oscConEmu(_ data: ArraySlice<UInt8>) {
+        if data.starts(with: Array("9;".utf8)) {
+            oscConEmuCurrentDirectory(data.dropFirst(2))
+        } else {
+            oscProgressReport(data)
+        }
+    }
+
+    // OSC 9;9 current directory, as Windows Terminal documents it for the prompts of
+    // cmd and PowerShell, a Windows path that may be quoted:
+    //    ESC ] 9 ; 9 ; "C:\Users\x" ESC \
+    // It sets hostCurrentDirectory to the URL OSC 7 would carry, file:///C:/Users/x
+    func oscConEmuCurrentDirectory(_ data: ArraySlice<UInt8>) {
+        if !tdel.isProcessTrusted(source: self) {
+            return
+        }
+        guard var path = String(bytes: data, encoding: .utf8) else {
+            return
+        }
+        if path.count >= 2, path.hasPrefix("\""), path.hasSuffix("\"") {
+            path = String(path.dropFirst().dropLast())
+        }
+        guard let url = Terminal.directoryURL(conEmuPath: path) else {
+            return
+        }
+        hostCurrentDirectory = url
+        tdel.hostCurrentDirectoryUpdated(source: self)
+    }
+
+    // the file URL for a drive path, C:\x as file:///C:/x, or for a path that has the
+    // form of a URL's path already, as from WSL. nil for others, such as \\server\share
+    static func directoryURL(conEmuPath path: String) -> String? {
+        let urlPath: String
+        if path.range(of: "^[A-Za-z]:([/\\\\]|$)", options: .regularExpression) != nil {
+            urlPath = "/" + path.replacingOccurrences(of: "\\", with: "/")
+        } else if path.hasPrefix("/") && !path.hasPrefix("//") {
+            urlPath = path
+        } else {
+            return nil
+        }
+        var components = URLComponents()
+        components.scheme = "file"
+        components.host = ""
+        components.path = urlPath
+        return components.string
     }
 
     // OSC 9;4 progress reporting:
